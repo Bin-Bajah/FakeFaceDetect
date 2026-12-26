@@ -103,6 +103,7 @@ def exploration():
         st.info("The image files for this family are not on this computer.")
     table("summary.csv", "Data audit")
     table("dedup_report.csv", "Duplicates removed")
+    table("shortcut_audit.csv", "Shortcut audit (metadata only, AUROC)")
 
 
 def configuration():
