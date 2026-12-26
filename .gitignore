@@ -1,0 +1,14 @@
+venv/
+data/
+app_data/
+outputs/
+__pycache__/
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.pt
+*.npz
+*.csv
+*.gz
+*.joblib
