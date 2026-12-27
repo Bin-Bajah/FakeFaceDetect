@@ -1,4 +1,4 @@
-import io, re, tempfile
+import io, re, tempfile, time
 from pathlib import Path
 import numpy as np, pandas as pd, streamlit as st
 import matplotlib.pyplot as plt
@@ -123,6 +123,120 @@ def configuration():
                         index=conds.index("test_unseen") if "test_unseen" in conds else 0)
     st.session_state.pick = (proto, model, cond, r.file.tolist())
     st.success(f"{len(r)} saved runs selected. Open Model evaluation to see them.")
+    retrain_section()
+
+
+@st.cache_resource(show_spinner="Loading cached features")
+def retrain_cache():
+    z = np.load(DATA / "retrain" / "retrain_cache.npz", allow_pickle=True)
+    return {k: z[k] for k in z.files}
+
+
+def train_live(fold, seed, bar):
+    """LOGO training of the gated model on cached features. Nothing is saved."""
+    import torch, torch.nn as nn
+    from torch.utils.data import WeightedRandomSampler
+    c = retrain_cache()
+    SA, FA, y, vver = c["SA"], c["FA"], c["y"], c["vver"]
+    family, split = c["family"], c["split"]
+    seen = family != fold  # the held-out family is never used for train or val
+    tr = np.where((split == "train") & seen)[0]
+    va = np.where((split == "val") & seen)[0]
+    te = np.where((split == "test") & ((family == "real") | (family == fold)))[0]
+
+    mu, sd = FA[0, tr].mean(0), FA[0, tr].std(0)
+    sd[sd == 0] = 1
+
+    def batch(ver, idx):
+        s = torch.from_numpy(SA[ver, idx].astype(np.float32))
+        f = torch.from_numpy(((FA[ver, idx] - mu) / sd).astype(np.float32))
+        return s, f
+
+    class Net(nn.Module):
+        def __init__(self, d=256, p=0.3):
+            super().__init__()
+            self.sem = nn.Sequential(nn.Linear(2048, d), nn.LayerNorm(d), nn.GELU())
+            self.freq = nn.Sequential(nn.Linear(204, d), nn.LayerNorm(d), nn.GELU())
+            self.gate = nn.Sequential(nn.Linear(2 * d, d), nn.Sigmoid())
+            self.head = nn.Sequential(nn.Dropout(p), nn.Linear(d, 128), nn.GELU(),
+                                      nn.Dropout(p), nn.Linear(128, 1))
+
+        def forward(self, s, f):
+            s, f = self.sem(s), self.freq(f)
+            g = self.gate(torch.cat([s, f], 1))
+            return self.head(g * s + (1 - g) * f).squeeze(1)
+
+    def predict_probs(m, ver, idx):
+        m.eval()
+        with torch.no_grad():
+            return torch.sigmoid(m(*batch(ver, idx))).numpy()
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed + 1000)
+    cell = pd.Series(y[tr]).astype(str) + "_" + pd.Series(c["skin"][tr])
+    w = 1.0 / cell.map(cell.value_counts())
+    sampler = WeightedRandomSampler(torch.tensor(w.values, dtype=torch.double),
+                                    num_samples=len(tr), replacement=True,
+                                    generator=torch.Generator().manual_seed(seed))
+    m = Net()
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=1e-4)
+    lossf = nn.BCEWithLogitsLoss()
+    best, best_epoch, state = -1, 0, None
+    for epoch in range(1, 51):
+        m.train()
+        order = np.array(list(sampler))
+        ver = rng.integers(0, 3, len(tr))
+        for start in range(0, len(tr), 256):
+            b = order[start:start + 256]
+            opt.zero_grad()
+            target = torch.tensor(y[tr[b]], dtype=torch.float32)
+            lossf(m(*batch(ver[b], tr[b])), target).backward()
+            opt.step()
+        auc = M.roc_auc_score(y[va], predict_probs(m, vver[va], va))
+        bar.progress(epoch / 50, text=f"Epoch {epoch}, validation AUROC {auc:.4f}")
+        if auc > best:
+            best, best_epoch = auc, epoch
+            state = {k: v.clone() for k, v in m.state_dict().items()}
+        elif epoch - best_epoch >= 5:
+            break
+    m.load_state_dict(state)
+    bar.progress(1.0, text="Finished")
+    d = pd.DataFrame({"y_true": y[te], "prob_fake": predict_probs(m, 0, te)})
+    return d, best_epoch, best
+
+
+def retrain_section():
+    st.subheader("Live retraining (proposed model, LOGO)")
+    if not (DATA / "retrain" / "retrain_cache.npz").exists():
+        st.warning("app_data/retrain/retrain_cache.npz was not found.")
+        return
+    fold = st.selectbox("Fold (held-out family)", ["diffusion", "faceswap", "gan", "reenact"],
+                        key="rt_fold")
+    seed = st.selectbox("Training seed", [0, 1, 2, 3, 4], key="rt_seed")
+    if st.button("Retrain now"):
+        start = time.time()
+        d, epoch, auc = train_live(fold, seed, st.progress(0.0, text="Starting"))
+        st.session_state.live = (fold, seed, d, epoch, auc, time.time() - start)
+    if "live" not in st.session_state:
+        return
+    fold, seed, d, epoch, auc, secs = st.session_state.live
+    st.write(f"Fold **{fold}**, seed **{seed}**: best epoch {epoch}, "
+             f"validation AUROC {auc:.4f}, time {secs:.0f} s (CPU)")
+
+    def row(t):
+        s = score(t)
+        return {"images": len(t), "fakes": int(t.y_true.sum()), **s}
+
+    cols = {"live retraining": row(d)}
+    r = runs()
+    old = r[(r.protocol == "LOGO") & (r.model == "gated") & (r.fold == fold) & (r.seed == seed)]
+    if len(old):
+        t = read(old.file.iloc[0])
+        cols["saved run"] = row(t[t.condition == "test_unseen"])
+    st.write("Unseen test, threshold 0.5")
+    st.dataframe(pd.DataFrame(cols))
+    st.caption("A live CPU run does not exactly repeat the saved GPU run. "
+               "Reported results come from the saved prediction files only.")
 
 
 def evaluation():
@@ -131,7 +245,7 @@ def evaluation():
     else:
         proto, model, cond, fs = st.session_state.pick
         st.subheader(f"{model}, {proto}, {cond}")
-        parts = [read(f).query("condition == @cond") for f in fs]
+        parts = [read(f).pipe(lambda d: d[d.condition == cond]) for f in fs]
         parts = [d for d in parts if len(d)]
         if parts:
             s = pd.DataFrame([score(d) for d in parts])
